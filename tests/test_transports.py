@@ -95,7 +95,7 @@ class TestCLIProvider(unittest.TestCase):
         self.registry = ModelRegistry.load(SETTINGS, transport="cli")
         # The CLI agents READ their working directory, so it has to be set.
         self.project_dir = Path(tempfile.mkdtemp())
-        self.registry.set_cli_cwd(self.project_dir)
+        self.registry.set_cli_cwd(self.project_dir, agent_tools=True)
 
     def tearDown(self):
         shutil.rmtree(self.project_dir, ignore_errors=True)
@@ -181,12 +181,46 @@ class TestCLIProvider(unittest.TestCase):
 
     def test_unset_project_dir_is_refused_rather_than_guessed(self):
         provider = self._provider()
-        self.registry.set_cli_cwd(None)
+        self.registry.set_cli_cwd(None, agent_tools=True)
         with mock.patch("subprocess.run") as runner:
             with self.assertRaises(ProviderError) as ctx:
                 provider.complete("s", [{"role": "user", "content": "q"}], "fast")
         runner.assert_not_called()
         self.assertIn("project directory", str(ctx.exception).lower())
+
+    def test_tools_off_runs_in_an_empty_scratch_dir_with_no_tools_flags(self):
+        """Without --project-dir the agent gets the prompt and nothing else."""
+        provider = self._provider()
+        self.registry.set_cli_cwd(self.project_dir, agent_tools=False)
+        seen = {}
+
+        def fake_run(argv, **kwargs):
+            seen["argv"] = list(argv)
+            seen["cwd"] = Path(kwargs["cwd"])
+            seen["listing"] = list(seen["cwd"].iterdir())
+            return mock.Mock(returncode=0, stdout="answer text", stderr="")
+
+        with mock.patch("subprocess.run", side_effect=fake_run):
+            provider.complete("s", [{"role": "user", "content": "q"}], "fast")
+
+        self.assertNotEqual(seen["cwd"], self.project_dir.resolve())
+        self.assertEqual(seen["listing"], [], "scratch dir must be empty")
+        self.assertFalse(seen["cwd"].exists(), "scratch dir must be cleaned up")
+        i = seen["argv"].index("--tools")
+        self.assertEqual(seen["argv"][i + 1], "")
+        self.assertIn("--strict-mcp-config", seen["argv"])
+
+    def test_tools_on_passes_no_tools_flags(self):
+        provider = self._provider()
+        seen = {}
+
+        def fake_run(argv, **kwargs):
+            seen["argv"] = list(argv)
+            return mock.Mock(returncode=0, stdout="answer text", stderr="")
+
+        with mock.patch("subprocess.run", side_effect=fake_run):
+            provider.complete("s", [{"role": "user", "content": "q"}], "fast")
+        self.assertNotIn("--tools", seen["argv"])
 
     def test_output_tokens_are_estimated_from_the_answer_not_the_transcript(self):
         """Regression: tokens_out measured stdout, but with -o the answer is a file."""
@@ -279,6 +313,28 @@ class TestCLIProvider(unittest.TestCase):
         message = str(ctx.exception)
         self.assertIn("Sep 20th, 2026 12:11 PM", message, "reset time is surfaced")
         self.assertIn("--via api", message, "offers the paid escape hatch")
+
+    def test_session_limit_is_a_quota_stop(self):
+        """Claude's 'session limit' wording must stop the run with the reset
+        time, not surface as a generic failure that gets retried."""
+        from claudex.providers.cli_api import QuotaExhausted
+        provider = self._provider()
+        fake = mock.Mock(
+            returncode=1, stdout="",
+            stderr="You've hit your session limit - resets at 4:30pm (Asia/Kolkata)",
+        )
+        with mock.patch("subprocess.run", return_value=fake):
+            with self.assertRaises(QuotaExhausted) as ctx:
+                provider.complete("s", [{"role": "user", "content": "q"}], "fast")
+        self.assertIn("4:30pm", str(ctx.exception))
+
+    def test_answer_about_session_limits_is_content(self):
+        provider = self._provider()
+        answer = "Rate-limit each user session; show the session limit in the UI."
+        fake = mock.Mock(returncode=0, stdout=answer, stderr="")
+        with mock.patch("subprocess.run", return_value=fake):
+            completion = provider.complete("s", [{"role": "user", "content": "q"}], "fast")
+        self.assertEqual(completion.text, answer)
 
     def test_short_successful_answer_may_discuss_quota(self):
         """A concise review is content even when it contains outage keywords."""

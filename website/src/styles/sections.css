@@ -1,0 +1,5 @@
+section{position:relative}
+.sec{padding:clamp(90px,13vw,160px) 0}
+.sec-head{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:2rem 4rem;align-items:end;margin-bottom:clamp(48px,6vw,80px)}
+.sec-head .eyebrow{display:block;margin-bottom:1.1rem}
+.divider{height:1px;background:linear-gradient(90deg,transparent,var(--line) 20%,var(--line) 80%,transparent)}

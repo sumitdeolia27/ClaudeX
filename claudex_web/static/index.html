@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>ClaudeX Studio</title>
+<link rel="icon" href="/static/img/mark.svg" type="image/svg+xml">
+<link rel="preload" href="/static/fonts/google-sans-flex.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/static/css/app.css">
+<link rel="stylesheet" href="/static/css/theme.css">
+<script type="module" src="/static/js/app.js"></script>
+</head>
+<body>
+<a class="skip" href="#view">Skip to content</a>
+<div class="strip" id="strip" aria-live="polite"></div>
+<header class="nav" id="nav">
+  <a class="brand" href="#/" aria-label="ClaudeX Studio home">
+    <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+      <path d="M6 6c6 3 9 6 10 10-1 4-4 7-10 10" class="mark-a"/>
+      <path d="M26 6c-6 3-9 6-10 10 1 4 4 7 10 10" class="mark-b"/>
+      <circle cx="16" cy="16" r="2.6" class="mark-c"/>
+    </svg>
+    <span>claudex</span><span class="brand-tag">Studio</span>
+  </a>
+  <nav class="links" aria-label="Main">
+    <a href="#/runs" data-nav="runs">Runs</a>
+    <a href="#/phases" data-nav="phases">Phases</a>
+    <a href="#/setup" data-nav="setup">Setup</a>
+  </nav>
+  <a class="btn btn-primary btn-sm" href="#/" data-new>New run</a>
+</header>
+<main id="view" tabindex="-1"></main>
+<footer class="foot">
+  <div class="foot-editions">
+    <div>
+      <span class="eyebrow">Web edition</span>
+      <h3>You are here.</h3>
+      <p>Start it with <code>python -m claudex web</code>, or open the ClaudeX Studio app.</p>
+    </div>
+    <div>
+      <span class="eyebrow">CLI edition</span>
+      <h3>Same engine, same runs folder.</h3>
+      <p><code>python -m claudex create "your idea"</code></p>
+    </div>
+  </div>
+  <div class="foot-art">
+    <p class="foot-copy">&copy;2026<strong>ClaudeX Studio</strong>Argue first. Build second.</p>
+    <img class="hand l" src="/static/img/hand-left.png" width="582" height="290" alt="" loading="lazy">
+    <img class="hand r" src="/static/img/hand-right.png" width="558" height="328" alt="" loading="lazy">
+    <span class="spark" aria-hidden="true"></span>
+    <p class="foot-word" aria-hidden="true">ClaudeX</p>
+  </div>
+</footer>
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+</body>
+</html>

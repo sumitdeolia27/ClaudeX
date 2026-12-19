@@ -8,8 +8,55 @@ Zero third-party dependencies. Python 3.10+ standard library only. Runs on Windo
 
 ---
 
+## Two editions, one engine
+
+| | CLI edition | Web edition (ClaudeX Studio) |
+|---|---|---|
+| Start | `python -m claudex <command>` | `python -m claudex web` (or `python -m claudex_web`) |
+| Code | `claudex/` | `claudex_web/` |
+| For | scripting, CI, long unattended runs | watching a debate live, reading blueprints, browsing the product |
+| Installed command | `claudex` | `claudex-web` (after `pip install -e .`) |
+
+Both editions read and write the same `runs/` folder, so a run started in one shows up in the other. The web edition does not re-implement anything: every button builds the argv a person would type, parses it with the CLI's own parser and calls the CLI's own command function. Only the console is swapped, so output becomes a live event stream instead of terminal text. Each action in the browser shows its CLI equivalent with a copy button.
+
+### Desktop app (Windows)
+
+The web edition also ships as one file, `ClaudeX-Studio.exe`, for people who don't want to install Python. Double-click it and Studio opens in the browser, on this PC only. Runs are saved in `%USERPROFILE%\ClaudeX` (set `CLAUDEX_HOME` to use another folder); a `.env` with API keys goes there too. Real debates still need the `claude` and `codex` CLIs signed in, or API keys; the offline mock needs nothing.
+
+Build it yourself:
+
+```
+python packaging/build_windows.py      # writes dist/ClaudeX-Studio.exe
+```
+
+The script puts PyInstaller in a throwaway `build/venv`; the app itself still has no dependencies. Only the two packages, `claudex_web/static`, `config/` and `.env.example` go in: never `.env` or `runs/`.
+
+### Web edition
+
+```
+python -m claudex web                 # opens http://localhost:8765/
+python -m claudex web --port 8766 --no-browser
+```
+
+What it gives you:
+
+- **Start a run** from one line, choose models (auto, subscriptions, API keys, offline mock), rounds and quality, and optionally build the product once the blueprint passes.
+- **Debate theater**: propose, critique, revise and judge light up as the engine works, with the live score, the rubric and a strip of every phase.
+- **Phase drawer**: the accepted section, each round's critique, the judge's blocking gaps.
+- **Blueprint** with a contents sidebar, **product** task list and file viewer, **activity** log over Server-Sent Events, **cost** ledger, and the CLI's **report** embedded.
+- **Setup**: which transports are ready, a probe for the CLIs, the model registry and routing.
+
+Stack: a standard-library HTTP server (`claudex_web/server.py`) with a JSON API and SSE, a job runner that drives `claudex.cli` in background threads (`jobs.py`), read-only views over `runs/` (`views.py`), and a no-build frontend in plain ES modules and CSS (`claudex_web/static/`).
+
+Safety: it binds to `127.0.0.1` by default. It refuses requests whose `Host` header does not name that address (DNS rebinding) and any write without the `X-ClaudeX-Client` header (cross-site requests). `--verify-command` and `--project-dir` are CLI-only: the browser can never run a program or point the agents at another folder. The CLI's `report.html` is served in an opaque-origin sandbox.
+
+Cancelling is cooperative: **Stop** takes effect at the engine's next output line, so a model call already in flight finishes first. Finished phases are saved, as with Ctrl+C in the CLI. Jobs live in server memory; a short history per run is kept in `runs/<slug>/web-jobs.json`.
+
+---
+
 ## Table of contents
 
+- [Two editions, one engine](#two-editions-one-engine)
 - [Requirements](#requirements)
 - [Setup](#setup)
 - [How to make a project](#how-to-make-a-project)
@@ -93,6 +140,16 @@ OPENAI_API_KEY=sk-...
 
 A subscription is **not** an API key. Being signed in to Claude or ChatGPT gives you no key; the `cli` transport exists precisely so a subscription can be used instead.
 
+The models behind each tier live in `config/models.json`:
+
+| Tier | Claude | Effort | Price in / out per 1M tokens |
+|---|---|---|---|
+| deep | `claude-opus-5-5` | high | $4 / $20 |
+| balanced | `claude-sonnet-5-5` | medium | $2 / $10 |
+| fast | `claude-haiku-5-5` | low | from $0.10 / $0.50 |
+
+Claude 5.5 models think adaptively, and the thinking counts toward `max_tokens`. How hard they think is set per tier with `effort`, which is sent as `output_config.effort`. Do not add `temperature` or a thinking budget to a tier: current Claude models reject both with a 400. The GPT prices in that file are unverified; check them against OpenAI's pricing page before trusting an estimate.
+
 ---
 
 ## How to make a project
@@ -154,14 +211,17 @@ If it says `single-vendor`, one CLI is missing and the critique is worthless as 
 Each phase then prints who is doing what:
 
 ```
-Phase 1: Problem Definition & Requirements  [deep]
-  -> round 1/1 - claude writes, gpt attacks
-     propose   claude:deep      claude-opus-5
-     critique  gpt:deep         gpt-6-astra
-     revise    claude:deep      claude-opus-5
-     judge     gpt:balanced     gpt-5.6-terra
-  -> score 89/100 -> ACCEPT
+[1/15] Phase 1: Problem Definition & Requirements  (deep)
+  -> round 1/2 - claude writes, gpt attacks
+     propose   claude:balanced  claude-sonnet-5-5
+     critique  gpt:balanced     gpt-5.5
+     revise    claude:balanced  claude-sonnet-5-5
+     judge     gpt:deep         gpt-5.5-pro
+  -> score 89/100 -> ACCEPT   (critique: 1 blocker, 3 major, 2 minor)
+  OK phase 1 accepted at 89/100 in 4m 12s
 ```
+
+When the run ends it prints one line per phase (score, rounds, result) and names any phase that stayed below the accept score.
 
 ### Resume after it stops
 
@@ -180,6 +240,15 @@ python -m claudex build --run space-attack
 ```
 
 Writes `blueprint.md`, `open-questions.md` and `report.html`. Add `--no-summary` to skip the model-written executive summary — useful when you are out of quota, since that summary costs one more call.
+
+`report.html` is the blueprint you actually read. It is one file with no network access, so you can mail it or open it offline:
+
+- **Argument map** — one column per phase, height is the judge's score, colour is the vendor that wrote it, with the accept line drawn in. Select a column to jump to that section.
+- **Every section, rendered** — headings, tables, code and Mermaid source with copy buttons. Each one shows who wrote it, who attacked it, the five rubric scores and any gap still open.
+- **How each section was argued** — open a section's debate to see each round's critique: every issue with its severity and the fix the critic asked for.
+- **Decisions** — every `D3.2`-style decision, grouped by phase. A decision id anywhere in the text links to it.
+- **Open questions, model usage and the product build** (after `make`).
+- Search (press `/`) across phases, decisions and questions; light and dark themes; works on a phone; prints without the sidebar.
 
 ### Build the actual product
 
@@ -221,11 +290,12 @@ python -m claudex runs
 | `--run <slug>` | most | which run. **Must come after the subcommand.** |
 | `--via auto\|api\|cli` | run, build, make, create | transport. `auto` prefers keys, falls back to CLIs |
 | `--phases 1-9,12,20` | run | subset instead of all |
-| `--rounds N` | run, create | max debate rounds per phase (default 2) |
+| `--rounds N` | run, create | max debate rounds per phase (default 2). Round 2 runs only for a phase that scored below `--accept-score` |
+| `--quality economy\|max` | run, make, create | `economy` (default) drafts, attacks and revises `deep` phases on the balanced tier; the judge stays on top. `max` uses `routing` exactly as written |
 | `--accept-score N` | run, create | rubric score needed to accept (default 80) |
 | `--force` | run | redo phases already accepted |
 | `--offline` | run, build, make, create | deterministic mock, no calls, no spend |
-| `--project-dir <path>` | run, make, create | directory the CLI agents read while planning. Defaults to the run's folder, **not** the ClaudeX repo |
+| `--project-dir <path>` | run, make, create | lets the CLI agents read this codebase while planning. Without it their tools are off and they see only the prompt |
 | `--lead claude\|gpt` | run, make, create | force one author instead of alternating |
 | `--solo claude\|gpt` | make | one vendor writes *and* reviews, instead of cross-vendor review. Unblocks a build when the other vendor's window is spent — scores become self-assessed |
 | `--no-dual-judge` | run | skip the second judge on borderline scores |
@@ -254,7 +324,7 @@ Which directory they read is therefore a real decision, and it is yours:
 python -m claudex run --run tetris --via cli --project-dir ../tetris-game
 ```
 
-`--project-dir` defaults to the run's own folder (`runs/<slug>/`), which contains the brief and the accepted sections so far. Point it at an existing codebase when you want the models to design *against that code*.
+Without `--project-dir` the agents get **no tools**: `claude` runs with `--tools "" --strict-mcp-config`, and both CLIs run in an empty temporary folder, so `codex` has nothing to read either. Every prompt already carries the brief and the earlier decisions, and agent tool use is token spend the ledger cannot see. Point `--project-dir` at an existing codebase when you want the models to design *against that code*; that switches their tools back on. The flags live in `no_tools_args` in `config/models.json`.
 
 > Before this was a flag, the working directory silently fell back to wherever `claudex` was launched from — in practice the ClaudeX repo itself. Every blueprint for any other project was built while the agents read ClaudeX's source tree. If you have runs from before this change, that is why their file citations look wrong.
 
@@ -264,7 +334,9 @@ On the `cli` transport ClaudeX strips `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` f
 
 ## Quota, cost and time
 
-A full run is roughly **5 calls per phase** — propose, critique, revise, judge, summarize — plus a second judge on borderline scores. That is 5× what a single-model tool would spend, by design.
+A full run is roughly **4 calls per phase** — propose, critique, revise, judge — plus a second judge on borderline scores. The revise call also writes the summary later phases read (a `<downstream-summary>` block, removed from the saved section), so a separate summarize call runs only when that block is missing. That is 4× what a single-model tool would spend, by design.
+
+The judge gets the earlier decisions as decision lines only (`D3.2: …`), not the full summaries the author and critic worked from. That is all it needs to score `consistency`.
 
 Context is re-sent every step: the critique carries the draft, the revise carries the draft *and* the critique, the judge carries the finished section. Inputs are therefore 3–4× the distinct content.
 
@@ -282,16 +354,18 @@ ClaudeX defends against this in `config/models.json`:
 `max_calls_per_run` is a runaway-loop safety net, not a budget. It was previously 120, which a 25-phase run at the default `--rounds 2` (projecting ~200 typical / 250 worst-case calls) could not fit inside — so the documented defaults stopped around phase 15 and every example in this README quietly used `--rounds 1` instead. `claudex run` now prints the projection before spending anything:
 
 ```
-quota:    ~200 calls typical, 250 worst case, cap 260 (config/models.json)
+quota:    ~175 calls typical, 250 worst case, cap 260 (config/models.json)
 ```
 
-**To spend less**, change `routing` in the same file — move `propose`, `critique` and `revise` from `deep` to `balanced`. That takes the heavy calls off the top-tier model and roughly cuts time and quota by half, at some quality cost.
+**Spending less is the default.** `--quality economy` applies `routing_economy` from the same file, which moves `propose`, `critique` and `revise` on `deep` phases from `deep` to `balanced`. That takes the heavy calls off the top-tier model, roughly halving time and quota on those phases, at some quality cost. A low score still escalates to `deep` for round 2. Pass `--quality max` for the original routing.
+
+`make` also sends less. Each build task gets the files it depends on in full, other source files as an outline of their top-level declarations, small configs whole, and everything else by path only: 40k characters for implement and 24k for review, down from 120k sent to both. `node_modules`, lockfiles and binary assets (audio, images, fonts) are never sent. A reply whose JSON is broken but complete is retried with that reply alone, not the whole prompt. Replayed against the real `space-attack` run, build context drops by 63%.
 
 **When one vendor's window is already spent**, `claudex make --solo claude` (or `--solo gpt`) builds with that vendor alone rather than waiting for the other to reset. The same model then writes, critiques and scores, so the rubric is self-assessed — which is why `run`, `create` and `build` do not offer the flag.
 
 Two roles are deliberately *not* cheap, and moving them down costs more than it saves:
 
-- **`summarize`** — its output is the only view later phases ever get of an accepted section. Sections compress to 3–12% of their size before any downstream phase reads them, so whichever model runs this role decides what survives. It used to run on `fast` for every profile, which meant the weakest model was the highest-leverage component in the pipeline.
+- **`summarize`** — now written by the reviser in the same call, so it runs on the revise tier. Its output is the only view later phases ever get of an accepted section. Sections compress to 3–12% of their size before any downstream phase reads them, so whichever model runs this role decides what survives. It used to run on `fast` for every profile, which meant the weakest model was the highest-leverage component in the pipeline.
 - **`judge`** — a judge routed below the author's tier cannot meaningfully reject its work. On `deep` phases the author is the top tier, so the judge now is too.
 
 > **`cost` reports $0.00 on the cli transport, and that is not the same as free.**
@@ -384,7 +458,7 @@ runs/<slug>/
   transcript/NN-slug.json   every propose/critique/revise/judge exchange
   blueprint.md          all sections assembled
   open-questions.md     what the debate could not settle
-  report.html           scores and model attribution, open in a browser
+  report.html           the whole blueprint, searchable, with each debate - open in a browser
   decisions.json        every numbered decision, extracted
   summary.json          run-level totals
 ```
@@ -403,7 +477,7 @@ runs/<slug>/
 | `'codex' is not on PATH` | CLI not installed | `npm install -g @openai/codex`, then `codex login` |
 | `single-vendor` in the header | one CLI missing or signed out | fix it — the scores mean nothing otherwise |
 | `Your credit balance is too low` | valid key, no credits | add credits, or `--via cli` |
-| Phase scores `0/100` | judge reply did not parse | check `parsed` in the transcript; rerun with `--force` |
+| Phase scores `--` (unscored) | judge reply did not parse | check `parsed` in the transcript; rerun with `--force` |
 | Blocked network in a sandbox | egress policy | the CLIs need `api.anthropic.com` and `api.openai.com` |
 
 ---
@@ -424,9 +498,9 @@ When the judge's reply did not match the rubric format, every dimension defaulte
 
 `parse_judgement` now returns `total: None` and `verdict: UNSCORED`. Unscored phases render as `--` in `report.html` and `blueprint.md`, are excluded from averages, and never trigger escalation. A borderline-or-unparsed primary judgement now also triggers the second judge, which often rescues the phase for one cheap call.
 
-**3. `"session limit"` is not in `QUOTA_EXHAUSTED`.**
+**3. `"session limit"` was not in `QUOTA_EXHAUSTED`.** *(fixed)*
 
-The table matches `"usage limit"` but not `"session limit"`, so that genuine quota stop surfaces as a generic `failed (exit 1)` and skips the reset-time guidance.
+The table matched `"usage limit"` but not `"session limit"`, so that genuine quota stop surfaced as a generic `failed (exit 1)` and skipped the reset-time guidance. `session limit`, `weekly limit` and `hit your limit` are now quota stops. They are only matched against CLI diagnostics, never against a successful answer, so a section about session limits is still content.
 
 **4. The `cli` ledger cannot measure what it reports.** See [Quota, cost and time](#quota-cost-and-time).
 

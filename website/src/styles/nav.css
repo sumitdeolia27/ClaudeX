@@ -1,0 +1,23 @@
+.nav{position:fixed;inset:0 0 auto;z-index:50;transition:background .3s ease,border-color .3s ease,backdrop-filter .3s ease;border-bottom:1px solid transparent}
+.nav.scrolled{background:rgba(13,13,13,.72);backdrop-filter:blur(16px) saturate(130%);-webkit-backdrop-filter:blur(16px) saturate(130%);border-color:var(--hair)}
+.nav-in{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;height:72px}
+.brand{display:inline-flex;align-items:center;gap:.6rem;font-size:1.2rem;font-weight:600;letter-spacing:-.02em}
+.brand svg{width:30px;height:30px}
+.nav-links{display:flex;gap:clamp(1.4rem,2.6vw,2.4rem);list-style:none}
+.nav-links a{color:var(--g1);font-size:.95rem;transition:color .18s ease}
+.nav-links a:hover{color:#fff}
+.nav-cta{justify-self:end;display:flex;align-items:center;gap:.75rem}
+.nav-cta .btn{height:42px;padding:0 1.15em;font-size:.92rem}
+.burger{display:none;justify-self:end;width:42px;height:42px;border-radius:12px;border:1px solid var(--hair);position:relative}
+.burger span{position:absolute;left:12px;right:12px;height:1.5px;background:#fff;border-radius:2px;transition:transform .3s var(--ease),opacity .2s ease}
+.burger span:nth-child(1){top:15px}.burger span:nth-child(2){top:20px}.burger span:nth-child(3){top:25px}
+.burger[aria-expanded="true"] span:nth-child(1){transform:translateY(5px) rotate(45deg)}
+.burger[aria-expanded="true"] span:nth-child(2){opacity:0}
+.burger[aria-expanded="true"] span:nth-child(3){transform:translateY(-5px) rotate(-45deg)}
+.overlay{position:fixed;inset:0;z-index:40;background:radial-gradient(90% 60% at 80% 0%,rgba(240,162,76,.16),transparent 60%),rgba(10,9,8,.92);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);display:flex;flex-direction:column;justify-content:center;padding:96px clamp(24px,7vw,56px) 40px;opacity:0;visibility:hidden;transition:opacity .34s ease,visibility .34s}
+.overlay.open{opacity:1;visibility:visible}
+.overlay a.big{font-size:clamp(2.2rem,9vw,3.4rem);font-weight:500;letter-spacing:-.03em;padding:.12em 0;opacity:0;transform:translateY(14px);transition:opacity .5s var(--ease),transform .5s var(--ease),color .2s}
+.overlay.open a.big{opacity:1;transform:none}
+.overlay.open a.big:nth-child(2){transition-delay:.06s}.overlay.open a.big:nth-child(3){transition-delay:.12s}.overlay.open a.big:nth-child(4){transition-delay:.18s}
+.overlay a.big:hover{color:var(--amber)}
+.overlay .btn{margin-top:2rem;justify-content:center}

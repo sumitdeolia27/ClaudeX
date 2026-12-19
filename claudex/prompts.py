@@ -176,11 +176,45 @@ version of this section.
   accepted and what you rejected, with reasons.
 
 Keep the exact output format of the original draft, including the closing
-```json block, which must be updated to match your final text."""
+```json block, which must be updated to match your final text.
+
+After the ```json block, end your reply with a summary for later phases,
+wrapped exactly like this:
+
+<downstream-summary>
+- D{pid}.1: the choice - short reason
+</downstream-summary>
+
+The summary is the only view later phases get of this section. One bullet per
+decision ID with a short reason, plus every number, threshold, version, named
+technology, hard constraint and unresolved risk. No narrative, no preamble,
+readable clauses rather than shorthand, 350 words maximum."""
+
+
+SUMMARY_OPEN = "<downstream-summary>"
+SUMMARY_CLOSE = "</downstream-summary>"
+
+
+def split_summary(text: str) -> tuple[str, str]:
+    """Separate a revise reply into (section, downstream summary).
+
+    The summary is asked for inside the revise call so a phase does not need a
+    separate summarize call. A reply without the block returns an empty
+    summary, and the engine then falls back to summarizing on its own.
+    """
+    start = text.rfind(SUMMARY_OPEN)
+    if start == -1:
+        return text, ""
+    end = text.find(SUMMARY_CLOSE, start)
+    inner_end = end if end != -1 else len(text)
+    summary = text[start + len(SUMMARY_OPEN):inner_end].strip()
+    rest_start = end + len(SUMMARY_CLOSE) if end != -1 else len(text)
+    section = (text[:start] + text[rest_start:]).rstrip()
+    return section, summary
 
 
 def revise(phase: dict, brief: str, dependencies: str, draft: str, critique_text: str, rnd: int) -> tuple[str, list[dict]]:
-    system = _header("revise", phase, rnd) + REVISE_SYSTEM
+    system = _header("revise", phase, rnd) + REVISE_SYSTEM.replace("{pid}", str(phase.get("id", 0)))
     user = f"""{context_block(brief, dependencies)}
 
 ## Phase: {phase['id']}. {phase['title']}

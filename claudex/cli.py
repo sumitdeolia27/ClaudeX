@@ -48,6 +48,8 @@ def build_parser() -> argparse.ArgumentParser:
     create.add_argument("--name", help="short project name (default: derived from the idea)")
     create.add_argument("--constraints", default="", help="hard product constraints")
     create.add_argument("--rounds", type=int, default=2)
+    create.add_argument("--quality", choices=["economy", "max"], default="economy",
+                        help="economy (default): deep phases draft, attack and revise on the balanced tier, judge stays on top. max: routing exactly as written in config/models.json - roughly twice the time and quota.")
     create.add_argument("--accept-score", type=float, default=80.0)
     create.add_argument("--lead", default="alternate")
     create.add_argument("--via", choices=["auto", "api", "cli"], default="auto")
@@ -62,7 +64,10 @@ def build_parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="debate the phases")
     _common(run)
     run.add_argument("--phases", default="all", help="e.g. 1-9,12,20 (default: all)")
-    run.add_argument("--rounds", type=int, default=2, help="max debate rounds per phase")
+    run.add_argument("--rounds", type=int, default=2,
+                     help="max debate rounds per phase. Round 2 runs only for a phase that scored below --accept-score")
+    run.add_argument("--quality", choices=["economy", "max"], default="economy",
+                     help="economy (default): deep phases draft, attack and revise on the balanced tier, judge stays on top. max: routing exactly as written in config/models.json - roughly twice the time and quota.")
     run.add_argument("--accept-score", type=float, default=80.0,
                      help="rubric score needed to accept a section (default 80)")
     run.add_argument("--lead", default="alternate",
@@ -103,6 +108,8 @@ def build_parser() -> argparse.ArgumentParser:
                       help="directory the CLI transport's agent reads while planning. Point it at the codebase you are designing for. Defaults to the run's own directory, NOT the ClaudeX repo.")
     make.add_argument("--offline", action="store_true")
     make.add_argument("--lead", default="alternate")
+    make.add_argument("--quality", choices=["economy", "max"], default="economy",
+                      help="economy (default): deep phases draft, attack and revise on the balanced tier, judge stays on top. max: routing exactly as written in config/models.json - roughly twice the time and quota.")
     make.add_argument("--solo", default="", metavar="VENDOR",
                       help="build with ONE vendor only (claude|gpt) instead of "
                            "cross-vendor review. Unblocks a build when the other "
@@ -170,16 +177,17 @@ def cmd_create(args, settings, console) -> int:
         accept_score=args.accept_score, lead=args.lead, via=args.via,
         offline=args.offline, no_profile=False, reprofile=False, no_cache=False,
         no_dual_judge=False, force=False, yes=args.yes, no_build=False,
-        project_dir=args.project_dir,
+        project_dir=args.project_dir, quality=args.quality,
     )
     result = cmd_run(run_args, settings, console)
     if result:
         return result
     make_args = argparse.Namespace(
         run_slug=run.slug, quiet=args.quiet, via=args.via, offline=args.offline,
-        lead=args.lead, verify_command=args.verify_command,
+        lead=args.lead, solo="", verify_command=args.verify_command,
         allow_incomplete=False, force_plan=False, force_tasks=False,
         no_cache=False, yes=args.yes, project_dir=args.project_dir,
+        quality=args.quality,
     )
     return cmd_make(make_args, settings, console)
 
@@ -217,17 +225,26 @@ def pin_project_dir(registry, run, requested: str, transport: str, offline: bool
             raise SystemExit(f"--project-dir does not exist: {target}")
     else:
         target = run.dir.resolve()
-    registry.set_cli_cwd(target)
+    # Asking for a project dir is asking the agents to read it. Without one
+    # their tools stay off: the prompt carries everything a phase needs.
+    registry.set_cli_cwd(target, agent_tools=bool(requested))
     if transport == "cli" and not offline:
-        console.say(f"  reading:  {target}")
-        if not requested:
-            console.dim("pass --project-dir to point the agents at an existing codebase")
+        if requested:
+            console.say(f"  reading:  {target} (agent tools on)")
+        else:
+            console.say("  reading:  nothing - agent tools off, prompt only")
+            console.dim("pass --project-dir to let the agents read an existing codebase")
 
 
-def resolve_transport(requested: str, registry, console) -> tuple[str, bool]:
+def resolve_transport(requested: str, registry, console,
+                      forced_offline: bool = False) -> tuple[str, bool]:
     """Decide between API keys and subscription CLIs. Returns (transport, offline)."""
     has_keys = bool(registry.live_vendors("api"))
     has_clis = bool(registry.live_vendors("cli"))
+    if forced_offline:
+        # --offline: pick the transport silently. Telling the user which paid
+        # path "will" be used is wrong when nothing is called at all.
+        return ("api" if has_keys or not has_clis else "cli"), True
 
     if requested == "api":
         if not has_keys:
@@ -257,11 +274,10 @@ def resolve_transport(requested: str, registry, console) -> tuple[str, bool]:
 def cmd_run(args, settings, console) -> int:
     settings.use_cache = not args.no_cache
     probe = ModelRegistry.load(settings)
-    transport, offline = resolve_transport(args.via, probe, console)
-    if args.offline:
-        offline = True
+    transport, offline = resolve_transport(args.via, probe, console, args.offline)
     registry = ModelRegistry.load(settings, transport=transport)
 
+    registry.quality = getattr(args, "quality", "economy")
     run = Run.load(settings, args.run_slug)
     pin_project_dir(registry, run, args.project_dir, transport, offline, console)
     router = Router(registry, lead=args.lead, offline=offline)
@@ -294,9 +310,11 @@ def cmd_run(args, settings, console) -> int:
 
     console.head(f"{run.name}")
     console.say(f"  mode:     {router.describe()}")
-    console.say(f"  transport:{'  offline mock' if offline else '  ' + transport}")
+    if not offline:
+        console.say(f"  transport: {transport}")
     console.say(f"  phases:   {len(ordered)} ({', '.join(str(p['id']) for p in ordered)})")
     console.say(f"  rounds:   up to {args.rounds}, accept at {args.accept_score:.0f}/100")
+    console.say(f"  quality:  {registry.quality}")
 
     if not offline and transport == "cli":
         typical, worst = projected_calls(
@@ -336,6 +354,7 @@ def cmd_run(args, settings, console) -> int:
             console.say("Cancelled.")
             return 1
 
+    run.data["accept_score"] = args.accept_score  # the report draws this line
     engine = DebateEngine(
         run=run, router=router, pool=pool, registry=registry, console=console,
         max_rounds=max(1, args.rounds), accept_score=args.accept_score,
@@ -344,16 +363,20 @@ def cmd_run(args, settings, console) -> int:
 
     started = time.time()
     completed = 0
+    stopped_early = False
     try:
-        for phase in ordered:
-            engine.run_phase(phase)
+        for index, phase in enumerate(ordered, 1):
+            engine.run_phase(phase, position=(index, len(ordered)))
             completed += 1
     except KeyboardInterrupt:
         console.warn("\nInterrupted. Finished phases are saved - rerun to continue.")
         return 130
     except QuotaExceeded as exc:
+        # Phases already finished are saved. Assemble what exists, but do not
+        # report success: `create` would otherwise go on to build the product
+        # from a blueprint that is missing phases.
         console.warn(str(exc))
-        completed = completed  # phases already saved by the engine
+        stopped_early = True
     except ProviderError as exc:
         console.err(str(exc))
         console.warn("Finished phases are saved. Fix the error and rerun to continue.")
@@ -365,9 +388,39 @@ def cmd_run(args, settings, console) -> int:
         f"{totals['calls']} model calls, ${totals['cost']:.4f}"
     )
 
+    _print_summary(run, ordered[:completed], args.accept_score, console)
+
     if not args.no_build:
         _do_build(run, tailored, router, pool, registry, console, write_summary=True)
+    if stopped_early:
+        console.warn(f"Stopped after {completed} of {len(ordered)} phase(s). "
+                     "Rerun the same command to continue.")
+        return 3
     return 0
+
+
+def _print_summary(run, phases, accept_score: float, console) -> None:
+    """One line per phase argued in this run, weakest first in the closing note."""
+    if not phases:
+        return
+    width = max(len(p["title"]) for p in phases)
+    console.say()
+    console.say(f"  {'Phase':<{width + 5}} {'Score':>5}  Rounds  Result")
+    scored = []
+    for p in phases:
+        meta = run.phase(p["id"])
+        score = meta.get("score")
+        if score is not None:
+            scored.append((score, p))
+        result = {"accepted": "accepted", "needs_work": "open gaps",
+                  "unscored": "unscored"}.get(meta.get("status", ""), "-")
+        console.say(f"  {p['id']:>3}  {p['title']:<{width}} {score_text(score):>5}  "
+                    f"{meta.get('rounds', 0):>6}  {result}")
+    weak = [p for s, p in sorted(scored, key=lambda x: x[0]) if s < accept_score]
+    if weak:
+        console.warn("Below the accept score: " + ", ".join(
+            f"{p['id']} {p['title']}" for p in weak[:5]
+        ) + ". Rerun them with --phases and --force once you have more detail.")
 
 
 def _do_build(run, phases, router, pool, registry, console, write_summary: bool):
@@ -385,8 +438,7 @@ def _do_build(run, phases, router, pool, registry, console, write_summary: bool)
 
 def cmd_build(args, settings, console) -> int:
     probe = ModelRegistry.load(settings)
-    transport, offline = resolve_transport(args.via, probe, console)
-    offline = offline or args.offline
+    transport, offline = resolve_transport(args.via, probe, console, args.offline)
     registry = ModelRegistry.load(settings, transport=transport)
     run = Run.load(settings, args.run_slug)
     pin_project_dir(registry, run, getattr(args, "project_dir", ""), transport,
@@ -405,8 +457,7 @@ def cmd_make(args, settings, console) -> int:
     """Build files from an accepted blueprint with adversarial review."""
     settings.use_cache = not args.no_cache
     probe = ModelRegistry.load(settings)
-    transport, offline = resolve_transport(args.via, probe, console)
-    offline = offline or args.offline
+    transport, offline = resolve_transport(args.via, probe, console, args.offline)
     registry = ModelRegistry.load(settings, transport=transport)
     run = Run.load(settings, args.run_slug)
     phases = profiler.apply_plan(load_phases(settings), run.data.get("plan"))
@@ -417,6 +468,7 @@ def cmd_make(args, settings, console) -> int:
             f"({', '.join(str(pid) for pid in pending)}). Resume `claudex run` first."
         )
         return 2
+    registry.quality = getattr(args, "quality", "economy")
     pin_project_dir(registry, run, args.project_dir, transport, offline, console)
     router = Router(registry, lead=args.lead, offline=offline, solo=args.solo)
     pool = ProviderPool(registry, settings, offline=offline, console=console)
@@ -443,6 +495,8 @@ def cmd_make(args, settings, console) -> int:
     console.ok(f"product complete - {result['tasks']} task(s)")
     console.say(f"  product: {result['workspace']}")
     console.say(f"  verification: {result['verification']}")
+    # Refresh the report so it shows the build next to the plan.
+    console.say(f"  report:  {report.build(run, phases)}")
     return 0
 
 

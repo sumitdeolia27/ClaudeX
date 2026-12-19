@@ -7,6 +7,34 @@ import os
 from .base import Completion, Provider, ProviderError, get_json, post_json, timed
 
 
+def build_payload(spec: dict, system: str, messages: list[dict],
+                  max_tokens: int | None) -> dict:
+    """Messages API request body for one tier.
+
+    Two rules from the current API, both of which used to break every call on
+    the deep and balanced tiers:
+
+    - No sampling parameters. Claude 4.7 and later reject any non-default
+      `temperature`/`top_p` with a 400, so none is sent on any model.
+    - No manual thinking budget. `thinking: {type: "enabled", budget_tokens}`
+      is rejected on Claude 5 models, where adaptive thinking is on by default.
+      Depth is steered with `output_config.effort` instead.
+    """
+    # Adaptive thinking counts toward max_tokens, so a caller's small cap
+    # (1,100 for a summary) could leave no room for the answer itself. The
+    # tier's limit is a floor; it is a ceiling on spend, not a target.
+    tier_limit = int(spec.get("max_tokens", 4096))
+    payload: dict = {
+        "model": spec["model"],
+        "max_tokens": max(int(max_tokens or 0), tier_limit),
+        "system": system,
+        "messages": messages,
+    }
+    if effort := spec.get("effort"):
+        payload["output_config"] = {"effort": str(effort)}
+    return payload
+
+
 class AnthropicProvider(Provider):
     name = "anthropic"
 
@@ -17,9 +45,11 @@ class AnthropicProvider(Provider):
             raise ProviderError(
                 f"{spec.get('api_key_env')} is not set. Add it to .env or the environment."
             )
+        # api_version lives on the api transport, not on the vendor.
+        transport = self.registry.transport_spec(self.vendor, "api")
         return {
             "x-api-key": key,
-            "anthropic-version": spec.get("api_version", "2023-06-01"),
+            "anthropic-version": transport.get("api_version", "2023-06-01"),
         }
 
     def complete(
@@ -32,26 +62,14 @@ class AnthropicProvider(Provider):
     ) -> Completion:
         spec = self.registry.tier_spec(self.vendor, tier)
         url = f"{self.registry.base_url(self.vendor)}/v1/messages"
-        payload = {
-            "model": spec["model"],
-            "max_tokens": max_tokens or spec.get("max_tokens", 4096),
-            "system": system,
-            "messages": messages,
-        }
-        # Extended thinking requires temperature=1 and a budget under max_tokens.
-        budget = spec.get("thinking_budget")
-        if spec.get("thinking"):
-            budget = int(budget or max(1024, payload["max_tokens"] // 2))
-            payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
-            payload["temperature"] = 1
-        else:
-            payload["temperature"] = temperature
+        payload = build_payload(spec, system, messages, max_tokens)
 
         data, elapsed = timed(
             lambda: post_json(url, self._headers(), payload, self.timeout)
         )
 
         # Content is a list of blocks; thinking blocks are skipped, text is joined.
+        # `temperature` is accepted for interface parity and deliberately unused.
         parts = [
             block.get("text", "")
             for block in data.get("content", [])

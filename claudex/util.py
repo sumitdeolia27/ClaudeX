@@ -39,58 +39,123 @@ def truncate(text: str, max_chars: int, note: str = "\n\n...[truncated]") -> str
     return text[: max_chars - len(note)] + note
 
 
-def extract_json(text: str) -> dict | list | None:
-    """Pull the first JSON object/array out of a model reply.
+# A fenced block at the start of a line: ```lang ... ```. Line-anchored so an
+# inline mention such as ```` ```text ```` in prose is not taken for a fence.
+_FENCE_RE = re.compile(r"^[ \t]*```[ \t]*([\w+-]*)[^\n]*\n(.*?)^[ \t]*```", re.S | re.M)
 
-    Models wrap JSON in prose or fences often enough that trying `json.loads`
-    on the whole reply is not good enough.
-    """
-    if not text:
-        return None
-    fenced = re.search(r"```(?:json)?\s*(.+?)```", text, re.S)
-    candidates = []
-    if fenced:
-        candidates.append(fenced.group(1).strip())
-    candidates.append(text.strip())
-    for cand in candidates:
-        try:
-            return json.loads(cand)
-        except Exception:
-            pass
-        # Fall back to brace matching from the first opener.
-        for opener, closer in (("{", "}"), ("[", "]")):
-            start = cand.find(opener)
-            if start == -1:
+
+def _fences(text: str) -> list[tuple[str, str]]:
+    """Every fenced block as (language, body), in document order."""
+    return [(m.group(1).lower(), m.group(2)) for m in _FENCE_RE.finditer(text)]
+
+
+def _first_balanced(text: str, max_starts: int = 40):
+    """Parse the first balanced {...} or [...] that is valid JSON."""
+    tried = 0
+    for start, ch in enumerate(text):
+        if ch not in "{[":
+            continue
+        tried += 1
+        if tried > max_starts:
+            return None
+        opener, closer = ch, "}" if ch == "{" else "]"
+        depth, in_str, esc = 0, False, False
+        for i in range(start, len(text)):
+            c = text[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif c == "\\":
+                    esc = True
+                elif c == '"':
+                    in_str = False
                 continue
-            depth, in_str, esc = 0, False, False
-            for i in range(start, len(cand)):
-                ch = cand[i]
-                if in_str:
-                    if esc:
-                        esc = False
-                    elif ch == "\\":
-                        esc = True
-                    elif ch == '"':
-                        in_str = False
-                    continue
-                if ch == '"':
-                    in_str = True
-                elif ch == opener:
-                    depth += 1
-                elif ch == closer:
-                    depth -= 1
-                    if depth == 0:
-                        try:
-                            return json.loads(cand[start : i + 1])
-                        except Exception:
-                            break
+            if c == '"':
+                in_str = True
+            elif c == opener:
+                depth += 1
+            elif c == closer:
+                depth -= 1
+                if depth == 0:
+                    try:
+                        return json.loads(text[start:i + 1])
+                    except Exception:
+                        break
     return None
 
 
-def strip_json_blocks(text: str) -> str:
-    """Remove fenced json blocks so prose can be rendered without them."""
-    return re.sub(r"```json\s*.+?```", "", text, flags=re.S).strip()
+def extract_json(text: str) -> dict | list | None:
+    """Pull a JSON object/array out of a model reply.
 
+    Order: ```json fences (last first - a reply's own payload comes after any
+    examples), then untagged fences, then the bare reply. Fences in other
+    languages (```text, ```mermaid, ```python) are never parsed: picking the
+    first fence of any kind used to drop every decision from sections that
+    contained a diagram or a code sample.
+    """
+    if not text:
+        return None
+    fences = _fences(text)
+    tagged = [body for lang, body in fences if lang == "json"]
+    untagged = [body for lang, body in fences if lang == ""]
+    for body in [*reversed(tagged), *untagged]:
+        try:
+            return json.loads(body.strip())
+        except Exception:
+            found = _first_balanced(body)
+            if found is not None:
+                return found
+    stripped = text.strip()
+    try:
+        return json.loads(stripped)
+    except Exception:
+        pass
+    # Only scan the bare text when no fence held JSON, and skip code blocks
+    # so a brace inside a code sample cannot be mistaken for the payload.
+    return _first_balanced(_FENCE_RE.sub("", stripped) if fences else stripped)
+
+
+METADATA_KEYS = ("decisions", "covered", "not_covered", "open_questions")
+
+
+def section_metadata(text: str) -> dict:
+    """The machine-readable block that closes a section, or {}.
+
+    A section can carry example JSON (API payloads, schemas) as well as its
+    own metadata block. The metadata block is the last ```json fence whose
+    object has a decisions/covered/open_questions key.
+    """
+    for lang, body in reversed(_fences(text or "")):
+        if lang not in {"json", ""}:
+            continue
+        try:
+            data = json.loads(body.strip())
+        except Exception:
+            data = _first_balanced(body)
+        if isinstance(data, dict) and any(k in data for k in METADATA_KEYS):
+            return data
+    return {}
+
+
+def strip_metadata_block(text: str) -> str:
+    """Remove only the section's closing metadata block, keeping JSON examples."""
+    matches = list(_FENCE_RE.finditer(text or ""))
+    for m in reversed(matches):
+        if m.group(1).lower() not in {"json", ""}:
+            continue
+        body = m.group(2)
+        try:
+            data = json.loads(body.strip())
+        except Exception:
+            data = _first_balanced(body)
+        if isinstance(data, dict) and any(k in data for k in METADATA_KEYS):
+            return (text[:m.start()] + text[m.end():]).strip()
+    return (text or "").strip()
+
+
+def strip_json_blocks(text: str) -> str:
+    """Remove every fenced json block - for compact model context, not display."""
+    return re.sub(r"```json\s*.+?```", "", text, flags=re.S).strip()
 
 
 def score_text(value, width: int = 0) -> str:
@@ -138,7 +203,17 @@ def write_json(path: Path, data) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    # On Windows, replacing a file fails while any other handle has it open
+    # (a reader such as the web edition, an editor, an antivirus scan). Those
+    # handles are short-lived, so wait briefly instead of losing the save.
+    for attempt in range(20):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.05 * (attempt + 1))
 
 
 def write_text(path: Path, text: str) -> None:

@@ -1,0 +1,7 @@
+.js .rv{opacity:0;transform:translateY(22px);transition:opacity .9s var(--ease),transform .9s var(--ease)}
+.js .rv.in{opacity:1;transform:none}
+.js .hero h1 .line>span{transform:translateY(108%);transition:transform 1s var(--ease)}
+.js .hero.in h1 .line>span{transform:none}
+.js .hero.in h1 .line:nth-child(2)>span{transition-delay:.09s}
+.js .hero .stage{opacity:0;transform:translateY(30px) scale(.97);transition:opacity 1.1s var(--ease) .35s,transform 1.1s var(--ease) .35s}
+.js .hero.in .stage{opacity:1;transform:none}

@@ -7,15 +7,20 @@ from collections import Counter
 
 from . import prompts
 from .util import (
-    extract_json, mean_score, now_iso, score_text, strip_json_blocks, truncate,
-    write_json, write_text,
+    mean_score, now_iso, score_text, section_metadata, strip_metadata_block,
+    truncate, write_json, write_text,
 )
 
 HEADER_COMMENT = re.compile(r"^<!--.*?-->\s*", re.S)
 
 
 def _clean(section: str) -> str:
-    return strip_json_blocks(HEADER_COMMENT.sub("", section)).strip()
+    """Section text for readers: no header comment, no metadata block.
+
+    Only the closing metadata block goes. JSON the section uses as content
+    (API payloads, schemas, config samples) stays in the blueprint.
+    """
+    return strip_metadata_block(HEADER_COMMENT.sub("", section)).strip()
 
 
 def collect_decisions(run, phases: list[dict]) -> list[dict]:
@@ -24,8 +29,8 @@ def collect_decisions(run, phases: list[dict]) -> list[dict]:
         meta = run.phase(phase["id"])
         if not meta.get("section_file"):
             continue
-        data = extract_json(run.section_text(phase["id"])) or {}
-        decisions = data.get("decisions") if isinstance(data, dict) else []
+        data = section_metadata(run.section_text(phase["id"]))
+        decisions = data.get("decisions") or []
         for d in decisions if isinstance(decisions, list) else []:
             if not isinstance(d, dict):
                 continue
@@ -43,9 +48,7 @@ def collect_decisions(run, phases: list[dict]) -> list[dict]:
 def collect_open_questions(run, phases: list[dict]) -> list[dict]:
     out = []
     for phase in phases:
-        data = extract_json(run.section_text(phase["id"])) or {}
-        if not isinstance(data, dict):
-            continue
+        data = section_metadata(run.section_text(phase["id"]))
         for q in data.get("open_questions") or []:
             out.append({"phase": phase["id"], "title": phase["title"], "question": str(q)})
         for item in data.get("not_covered") or []:
@@ -65,6 +68,22 @@ def _digest(run, phases: list[dict], per_phase: int = 1800) -> str:
         body = meta.get("summary") or _clean(run.section_text(phase["id"]))
         parts.append(f"### {phase['id']}. {phase['title']}\n{truncate(body, per_phase)}")
     return "\n\n".join(parts)
+
+
+def saved_opening(run) -> str:
+    """The last executive summary: from state, or read back from blueprint.md
+    for runs made before the summary was saved in state."""
+    if run.data.get("opening"):
+        return run.data["opening"]
+    path = run.dir / "blueprint.md"
+    if not path.exists():
+        return ""
+    text = path.read_text(encoding="utf-8")
+    start = text.find("\n## Executive summary")
+    if start < 0:
+        return ""
+    end = text.find("\n## Contents", start)
+    return text[start:end if end > 0 else None].strip()
 
 
 def _summary_vendor(run, router) -> str:
@@ -102,8 +121,14 @@ def build(run, phases: list[dict], router, pool, registry, console,
             )
             run.record(0, "assemble", assignment, completion, registry)
             opening = completion.text.strip()
+            run.data["opening"] = opening  # the HTML report shows it too
         except Exception as exc:
             console.warn(f"executive summary failed: {str(exc)[:120]}")
+
+    if not opening:
+        # --no-summary, or the call failed: keep the summary written last time
+        # instead of silently dropping it from the rebuilt blueprint.
+        opening = saved_opening(run)
 
     decisions = collect_decisions(run, done)
     questions = collect_open_questions(run, done)

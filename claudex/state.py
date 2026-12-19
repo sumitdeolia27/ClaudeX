@@ -30,6 +30,21 @@ class Run:
         run = cls(settings=settings, slug=slug)
         if run.state_path.exists():
             run.data = read_json(run.state_path, {})
+            old = " ".join(str(run.data.get("brief", "")).split())
+            new = " ".join(str(brief or "").split())
+            accepted = sum(
+                1 for p in run.data.get("phases", {}).values()
+                if p.get("status") == "accepted"
+            )
+            if new and old and new != old and accepted:
+                # The accepted phases were argued against the old brief. Keeping
+                # them under a new brief would produce a blueprint for neither.
+                raise SystemExit(
+                    f"A run named '{slug}' already exists with a different brief "
+                    f"and {accepted} accepted phase(s).\n"
+                    f"  Pass --name to start a separate run, or delete "
+                    f"runs/{slug}/ to start this one over."
+                )
             run.data["brief"] = brief or run.data.get("brief", "")
             if constraints:
                 run.data["constraints"] = constraints

@@ -121,6 +121,10 @@ concrete choice rather than a list of options.
             f"### Changes made in round {rnd}\n"
             f"- Accepted the critic's blocker and tightened D{phase}.1.\n"
             f"- Rejected one minor note as out of scope.\n\n### Risks",
+        ) + (
+            f"\n\n<downstream-summary>\n"
+            f"- D{phase}.1: mock decision for {title} - keeps the offline run honest\n"
+            f"</downstream-summary>"
         )
 
     def _critique(self, phase: str, title: str, rnd: int) -> str:

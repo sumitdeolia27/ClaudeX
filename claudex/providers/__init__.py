@@ -130,10 +130,15 @@ class ProviderPool:
         temperature: float = 0.6,
     ) -> Completion:
         provider = self.get(vendor)
+        # A CLI agent with tools on reads its working directory, so the same
+        # prompt can deserve a different answer there. Key on what it can see.
+        agent_view = None
+        if provider.name == "cli" and getattr(self.registry, "cli_agent_tools", False):
+            agent_view = str(self.registry.cli_cwd)
         key = sha256_of(
             provider.name, vendor, tier,
             self.registry.model_id(vendor, tier) if not self.offline else "mock",
-            system, messages, max_tokens, temperature,
+            system, messages, max_tokens, temperature, agent_view,
         )
         if hit := self._cached(key):
             return hit
@@ -158,6 +163,12 @@ class ProviderPool:
                 self._last_call = time.time()
 
         completion = retry(_call, attempts=4, on_retry=_on_retry)
+        stop = completion.raw.get("stop_reason") or completion.raw.get("finish_reason")
+        if stop in {"max_tokens", "length"} and self.console:
+            self.console.warn(
+                f"{vendor}:{tier} hit its output limit - the reply is cut off. "
+                f"Raise max_tokens for the '{tier}' tier in config/models.json."
+            )
         if not completion.text.strip():
             raise ProviderError(
                 f"{vendor}:{tier} returned an empty response "

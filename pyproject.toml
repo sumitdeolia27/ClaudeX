@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "claudex"
+version = "0.1.0"
+description = "Two AI models from different vendors argue a project into a blueprint, then build it. CLI and web editions."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []  # standard library only, both editions
+
+[project.scripts]
+claudex = "claudex.cli:main"                 # CLI edition
+claudex-web = "claudex_web.__main__:main"    # web edition (ClaudeX Studio)
+
+# config/ and runs/ are read relative to the repo, so install editable:
+#   pip install -e .
+[tool.setuptools]
+packages = ["claudex", "claudex.providers", "claudex_web"]
+
+[tool.setuptools.package-data]
+claudex_web = ["static/*", "static/*/*", "static/*/*/*"]

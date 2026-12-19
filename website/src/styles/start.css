@@ -1,0 +1,6 @@
+.start{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,1.1fr);gap:clamp(24px,5vw,72px);align-items:start}
+.steps{list-style:none;display:grid;gap:14px;counter-reset:s}
+.steps li{counter-increment:s;display:grid;grid-template-columns:auto minmax(0,1fr);gap:1rem;align-items:start}
+.steps li::before{content:counter(s,decimal-leading-zero);font-family:var(--mono);font-size:.78rem;color:var(--amber);padding-top:.95rem;width:2em}
+.steps h4{font-weight:500;font-size:1.02rem;margin:.6rem 0 .5rem}
+.steps p{color:var(--g2);font-size:.9rem;margin-top:.5rem}

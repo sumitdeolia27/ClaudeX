@@ -28,7 +28,8 @@ from ..util import RetryableError, estimate_tokens
 # days away - so this must be checked BEFORE the transient patterns, which it
 # would otherwise match on "try again at ...".
 QUOTA_EXHAUSTED = (
-    "usage limit", "quota", "no credits remaining", "credit balance",
+    "usage limit", "session limit", "weekly limit", "hit your limit",
+    "quota", "no credits remaining", "credit balance",
     "purchase more credits", "upgrade to pro", "out of credits",
 )
 
@@ -98,6 +99,10 @@ class CLIProvider(Provider):
         # write just its final message to a file, use that instead - otherwise
         # the "response" is a transcript with the answer buried in it.
         self.output_file_flag: str = spec.get("output_file_flag", "")
+        # Flags that switch the agent's own tools off (file reads, search, MCP
+        # servers). Used whenever the user has not asked the agents to read a
+        # codebase - see ModelRegistry.cli_agent_tools.
+        self.no_tools_args: list[str] = list(spec.get("no_tools_args", []))
 
         if not self.command:
             raise ProviderError(f"No CLI command configured for vendor '{vendor}'.")
@@ -172,6 +177,9 @@ class CLIProvider(Provider):
         model = self.registry.model_id(self.vendor, tier, transport="cli")
         prompt = self._flatten(system, messages)
         argv = [*self.command, *self.extra_args]
+        agent_tools = bool(getattr(self.registry, "cli_agent_tools", False))
+        if not agent_tools:
+            argv += self.no_tools_args
         if self.model_flag:
             argv += [self.model_flag, model]
 
@@ -181,6 +189,15 @@ class CLIProvider(Provider):
             os.close(handle)
             out_file = Path(path)
             argv += [self.output_file_flag, str(out_file)]
+
+        # With tools off the agent runs in an empty scratch directory, so even a
+        # CLI that cannot switch its tools off (codex) finds nothing to read.
+        scratch: Path | None = None
+        if agent_tools:
+            cwd = self._resolved_cwd()
+        else:
+            scratch = Path(tempfile.mkdtemp(prefix="claudex-cwd-"))
+            cwd = scratch
 
         started = time.time()
         try:
@@ -199,7 +216,7 @@ class CLIProvider(Provider):
                 # and cites. It must be set explicitly by the caller - falling
                 # back to os.getcwd() means the model reads ClaudeX's own repo
                 # while planning somebody else's project.
-                cwd=str(self._resolved_cwd()),
+                cwd=str(cwd),
             )
         except subprocess.TimeoutExpired as exc:
             raise RetryableError(
@@ -207,6 +224,9 @@ class CLIProvider(Provider):
             ) from exc
         except FileNotFoundError as exc:
             raise ProviderError(f"'{self.exe_name}' not found on PATH.") from exc
+        finally:
+            if scratch is not None:
+                shutil.rmtree(scratch, ignore_errors=True)
 
         elapsed = time.time() - started
         stdout = (proc.stdout or "").strip()

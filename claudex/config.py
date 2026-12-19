@@ -4,13 +4,44 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .util import read_json
 
 PKG_ROOT = Path(__file__).resolve().parent
-PROJECT_ROOT = PKG_ROOT.parent
+
+# True inside the packaged desktop app (PyInstaller sets sys.frozen).
+FROZEN = bool(getattr(sys, "frozen", False))
+
+# Read-only files that ship with ClaudeX (config/). In the packaged app they
+# live in the folder PyInstaller unpacks to, which is deleted on exit, so
+# nothing may be written there.
+BUNDLE_ROOT = Path(getattr(sys, "_MEIPASS", PKG_ROOT.parent))
+
+
+def _home() -> Path:
+    """Where runs/, .cache/ and .env live: writable, and kept between launches.
+
+    CLAUDEX_HOME wins when set. The packaged app defaults to ~/ClaudeX; a
+    checkout keeps using the repo itself, as it always has.
+    """
+    env = os.environ.get("CLAUDEX_HOME", "").strip()
+    if env:
+        return Path(env).expanduser().resolve()
+    if FROZEN:
+        return Path.home() / "ClaudeX"
+    return PKG_ROOT.parent
+
+
+PROJECT_ROOT = _home()
+
+
+def _config_dir() -> Path:
+    """A config/ folder in the home overrides the shipped one (to edit models.json)."""
+    own = PROJECT_ROOT / "config"
+    return own if (own / "models.json").exists() else BUNDLE_ROOT / "config"
 
 
 def load_dotenv(path: Path | None = None) -> dict[str, str]:
@@ -24,7 +55,14 @@ def load_dotenv(path: Path | None = None) -> dict[str, str]:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, value = line.partition("=")
-        key, value = key.strip(), value.strip().strip('"').strip("'")
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        value = value.strip()
+        if value[:1] in {'"', "'"} and value.count(value[0]) >= 2:
+            value = value[1:value.index(value[0], 1)]
+        elif " #" in value:
+            value = value.split(" #", 1)[0].rstrip()
         loaded[key] = value
         os.environ.setdefault(key, value)
     return loaded
@@ -33,7 +71,7 @@ def load_dotenv(path: Path | None = None) -> dict[str, str]:
 @dataclass
 class Settings:
     root: Path = PROJECT_ROOT
-    config_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "config")
+    config_dir: Path = field(default_factory=_config_dir)
     runs_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "runs")
     cache_dir: Path = field(default_factory=lambda: PROJECT_ROOT / ".cache")
     use_cache: bool = True
@@ -75,10 +113,18 @@ class ModelRegistry:
         # provider refuses to guess, because guessing means os.getcwd(), which
         # is ClaudeX's own repo and not the project being planned.
         self._cli_cwd: Path | None = None
+        # Whether the CLI agents may use their own tools (read files, search,
+        # MCP servers). Off unless the user points --project-dir at a codebase:
+        # every prompt already carries the context a phase needs, and agent
+        # tool use is token spend the ledger cannot see.
+        self.cli_agent_tools: bool = False
+        # "max" uses routing as written. "economy" applies routing_economy on
+        # top, which takes the heavy writing roles off the top tier.
+        self.quality: str = "max"
 
     # -- CLI working directory -------------------------------------------
 
-    def set_cli_cwd(self, path) -> None:
+    def set_cli_cwd(self, path, agent_tools: bool = False) -> None:
         """Pin the directory the vendor CLIs run in.
 
         This is not cosmetic. `claude -p` and `codex exec` are agent loops that
@@ -86,6 +132,7 @@ class ModelRegistry:
         tree the models actually see and cite.
         """
         self._cli_cwd = Path(path).resolve() if path else None
+        self.cli_agent_tools = bool(agent_tools)
 
     @property
     def cli_cwd(self) -> Path | None:

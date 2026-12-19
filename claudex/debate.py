@@ -8,6 +8,7 @@ stronger model tier for the next round rather than simply retrying.
 
 from __future__ import annotations
 
+import re
 import time
 
 from . import prompts
@@ -26,17 +27,20 @@ def projected_calls(n_phases: int, rounds: int, dual_judge: bool = True) -> tupl
     """(typical, worst-case) model calls for a run. Must match run_phase().
 
     Per phase, round 1 costs propose + critique + revise + judge. Every extra
-    round reuses the previous revision as the draft, so it costs 3. One
-    summarize call condenses an accepted section for downstream phases, and a
-    borderline score can add a second judge in any round.
+    round reuses the previous revision as the draft, so it costs 3. The revise
+    call also writes the downstream summary; a separate summarize call happens
+    only when that block is missing. A borderline score can add a second judge
+    in any round.
 
     This lives next to the engine on purpose: when the call pattern changes,
     the estimate the user is quoted has to change with it.
     """
     rounds = max(1, rounds)
-    per_phase = 4 + 3 * (rounds - 1) + 1
+    per_phase = 4 + 3 * (rounds - 1)
     typical = per_phase * n_phases
-    worst = (per_phase + (rounds if dual_judge else 0)) * n_phases
+    # Worst case adds a second judge every round and the fallback summarize
+    # call for a revise reply that came back without its summary block.
+    worst = (per_phase + (rounds if dual_judge else 0) + 1) * n_phases
     return typical, worst
 
 
@@ -100,6 +104,12 @@ def parse_judgement(text: str) -> dict:
     }
 
 
+def issue_summary(issues: dict) -> str:
+    """'1 blocker, 2 minor' rather than '1B/0M/2m'."""
+    parts = [f"{issues.get(k, 0)} {k}" for k in ("blocker", "major", "minor") if issues.get(k)]
+    return ", ".join(parts) or "no issues"
+
+
 def count_issues(critique_text: str) -> dict:
     data = extract_json(critique_text) or {}
     issues = data.get("issues") if isinstance(data, dict) else None
@@ -133,6 +143,28 @@ def dependency_context(phase: dict, run) -> str:
     return truncate(joined, DEP_CONTEXT_BUDGET, "\n\n...[earlier context truncated]")
 
 
+_DECISION_LINE = re.compile(r"\bD\d+\.\d+\b")
+
+
+def decisions_only(dependencies: str) -> str:
+    """Cut dependency context down to phase headings and decision lines.
+
+    The judge scores `consistency` against earlier decisions, so it needs every
+    decision ID and its reason - but not the prose around them, which the
+    author and critic have already worked from. Falls back to the full text
+    when no decision IDs are found, so a judge is never left with nothing.
+    """
+    if not dependencies.strip():
+        return ""
+    kept = [
+        line for line in dependencies.splitlines()
+        if line.startswith("### Phase") or _DECISION_LINE.search(line)
+    ]
+    if not any(_DECISION_LINE.search(line) for line in kept):
+        return dependencies
+    return "\n".join(kept)
+
+
 # ----------------------------------------------------------- engine ------
 
 
@@ -161,18 +193,21 @@ class DebateEngine:
         self.console.dim(f"{assignment.role:<9} {assignment.label:<16} {completion.model}{tag}")
         return completion
 
-    def run_phase(self, phase: dict) -> dict:
+    def run_phase(self, phase: dict, position: tuple[int, int] | None = None) -> dict:
         started = time.time()
         pid = phase["id"]
         brief = self.run.brief
         constraints = self.run.constraints
         deps = dependency_context(phase, self.run)
+        judge_deps = decisions_only(deps)
 
-        self.console.head(f"Phase {pid}: {phase['title']}  [{phase['profile']}]")
+        counter = f"[{position[0]}/{position[1]}] " if position else ""
+        self.console.head(f"{counter}Phase {pid}: {phase['title']}  ({phase['profile']})")
 
         rounds: list[dict] = []
         escalation = 0
         section = ""
+        inline_summary = ""
         judgement = {"total": None, "verdict": "UNSCORED", "blocking_gaps": [],
                      "scores": {}}
         plan = self.router.plan_round(phase, escalation)
@@ -199,18 +234,18 @@ class DebateEngine:
                 pid, temperature=0.4,
             ).text
 
-            section = self._call(
+            section, inline_summary = prompts.split_summary(self._call(
                 plan["revise"],
                 prompts.revise(phase, brief, deps, draft, critique_text, rnd),
                 pid, temperature=0.55,
-            ).text
+            ).text)
 
-            judgement = self._judge(phase, brief, deps, section, rnd, escalation, plan)
+            judgement = self._judge(phase, brief, judge_deps, section, rnd, escalation, plan)
             issues = count_issues(critique_text)
 
             self.console.step(
                 f"score {score_text(judgement['total'])}/100 -> {judgement['verdict']}"
-                f"   (issues: {issues['blocker']}B/{issues['major']}M/{issues['minor']}m)"
+                f"   (critique: {issue_summary(issues)})"
             )
             if judgement["total"] is None:
                 self.console.warn(
@@ -242,7 +277,8 @@ class DebateEngine:
         accepted = (
             judgement["total"] is not None and judgement["total"] >= self.accept_score
         )
-        self._persist(phase, section, rounds, judgement, accepted, plan, started)
+        self._persist(phase, section, rounds, judgement, accepted, plan, started,
+                      inline_summary)
         return {"accepted": accepted, "score": judgement["total"], "rounds": len(rounds)}
 
     # -- judging ----------------------------------------------------------
@@ -290,14 +326,16 @@ class DebateEngine:
                     else "ACCEPT" if averaged >= self.accept_score else "ITERATE"
                 )
                 judgement["parsed"] = judgement.get("parsed") or other.get("parsed", False)
-                judgement["blocking_gaps"] = (
+                # Both judges often name the same gap; keep each one once.
+                judgement["blocking_gaps"] = list(dict.fromkeys(
                     judgement["blocking_gaps"] + other["blocking_gaps"]
-                )[:8]
+                ))[:8]
         return judgement
 
     # -- persistence ------------------------------------------------------
 
-    def _persist(self, phase, section, rounds, judgement, accepted, plan, started):
+    def _persist(self, phase, section, rounds, judgement, accepted, plan, started,
+                 inline_summary: str = ""):
         pid = phase["id"]
         section_path = self.run.section_path(phase)
         header = (
@@ -311,7 +349,7 @@ class DebateEngine:
             "rounds": rounds,
         })
 
-        summary = self._summarize(phase, section, plan)
+        summary = self._summarize(phase, section, plan, inline_summary)
         elapsed = time.time() - started
 
         self.run.phase(pid).update({
@@ -349,11 +387,18 @@ class DebateEngine:
                 f"in {human_duration(elapsed)}")
         (self.console.ok if accepted else self.console.warn)(line)
 
-    def _summarize(self, phase, section, plan) -> str:
-        """Condense long sections so later phases get signal, not volume."""
+    def _summarize(self, phase, section, plan, inline_summary: str = "") -> str:
+        """Condense long sections so later phases get signal, not volume.
+
+        Short sections pass through whole. Otherwise the summary the revise
+        call already wrote is used, and only when that is missing does this
+        spend a separate summarize call.
+        """
         body = strip_json_blocks(section)
         if len(body) <= SUMMARIZE_OVER:
             return body.strip()
+        if len(inline_summary.strip()) >= 40:
+            return inline_summary.strip()
         assignment = self.router.assign(
             "summarize", plan["propose"].vendor, phase.get("profile", "standard"),
             why="condensing an accepted section for downstream phases",

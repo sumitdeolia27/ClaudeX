@@ -9,6 +9,8 @@ only from the human invoking the CLI and always run without a shell.
 from __future__ import annotations
 
 import json
+import os
+import re
 import shlex
 import subprocess
 from pathlib import Path, PurePosixPath
@@ -20,6 +22,54 @@ MAX_TASKS = 60
 MAX_FILES_PER_TASK = 40
 MAX_FILE_CHARS = 1_000_000
 MAX_CONTEXT_CHARS = 120_000
+# Per-role workspace budgets. The reviewer already gets the proposed files in
+# full, so it needs far less of the existing workspace than the author does.
+IMPLEMENT_CONTEXT_CHARS = 40_000
+REVIEW_CONTEXT_CHARS = 24_000
+# Most paths listed by name once the content budget is spent.
+MAX_LISTED_PATHS = 150
+
+# Never shown to a model: dependency and build output, VCS data, lockfiles.
+# A product with an npm install would otherwise put thousands of
+# node_modules files into every prompt.
+SKIP_DIRS = frozenset({
+    "node_modules", ".git", ".hg", ".svn", "__pycache__", ".venv", "venv",
+    "dist", "build", "coverage", ".next", ".cache", ".pytest_cache", "target",
+})
+SKIP_FILES = frozenset({
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
+    "Cargo.lock", "composer.lock", ".DS_Store",
+})
+BINARY_SUFFIXES = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".svgz",
+    ".wav", ".mp3", ".ogg", ".flac", ".m4a", ".mp4", ".webm", ".mov",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot", ".zip", ".gz", ".tar",
+    ".7z", ".pdf", ".exe", ".dll", ".so", ".dylib", ".wasm", ".bin",
+    ".pyc", ".class", ".jar", ".glb", ".gltf", ".fbx", ".blend",
+})
+
+
+def _is_binary(path: Path) -> bool:
+    if path.suffix.lower() in BINARY_SUFFIXES:
+        return True
+    try:
+        with path.open("rb") as handle:
+            return b"\x00" in handle.read(2048)
+    except OSError:
+        return True
+
+
+def _prompt_files(workspace: Path) -> dict[str, Path]:
+    """Workspace files worth showing a model, keyed by relative POSIX path."""
+    found: dict[str, Path] = {}
+    for path in workspace.rglob("*"):
+        rel = path.relative_to(workspace)
+        if any(part in SKIP_DIRS for part in rel.parts[:-1]):
+            continue
+        if not path.is_file() or path.is_symlink() or path.name in SKIP_FILES:
+            continue
+        found[rel.as_posix()] = path
+    return found
 
 
 def safe_product_path(workspace: Path, raw: str) -> Path:
@@ -43,6 +93,40 @@ def safe_product_path(workspace: Path, raw: str) -> Path:
     return target
 
 
+def _looks_complete(text: str) -> bool:
+    """True when a reply ended normally and only its JSON syntax is broken."""
+    tail = text.rstrip()
+    if tail.endswith("```"):
+        tail = tail[:-3].rstrip()
+    return "{" in text and tail.endswith("}")
+
+
+def _json_retry_messages(user: str, reply: str) -> list[dict]:
+    """Build the retry for a reply that did not parse as JSON.
+
+    A reply that ended normally only needs its syntax fixed, so the retry
+    carries that reply alone - not the original prompt, which for a build task
+    is tens of thousands of tokens. A reply that was cut off or never produced
+    JSON has to be regenerated, so that retry keeps the full context.
+    """
+    if _looks_complete(reply):
+        return [{"role": "user", "content": (
+            "The reply below was meant to be one JSON object matching the schema "
+            "in your instructions, but it does not parse. Return it as one valid "
+            "JSON object with the same content. No prose, markdown fences, "
+            "comments, or trailing text.\n\n" + reply
+        )}]
+    return [
+        {"role": "user", "content": user},
+        {"role": "assistant", "content": reply},
+        {"role": "user", "content": (
+            "Your response was not a complete, valid JSON object. Return the "
+            "whole answer again as one valid JSON object matching the requested "
+            "schema. No prose, markdown fences, comments, or trailing text."
+        )},
+    ]
+
+
 def _json_call(pool, run, registry, assignment, system, user, role) -> dict:
     messages = [{"role": "user", "content": user}]
     for attempt in range(2):
@@ -61,14 +145,7 @@ def _json_call(pool, run, registry, assignment, system, user, role) -> dict:
         payload = extract_json(completion.text)
         if isinstance(payload, dict):
             return payload
-        messages.extend([
-            {"role": "assistant", "content": completion.text},
-            {"role": "user", "content": (
-                "Your response was not a valid JSON object. Return the same "
-                "answer again as one valid JSON object matching the requested "
-                "schema. No prose, markdown fences, comments, or trailing text."
-            )},
-        ])
+        messages = _json_retry_messages(user, completion.text)
     raise ProviderError(
         f"{assignment.label} returned invalid JSON twice for {role}. "
         "The product run is saved and can be resumed."
@@ -150,26 +227,126 @@ def _clean_bundle(payload: dict, workspace: Path) -> list[dict]:
     return files
 
 
-def _workspace_snapshot(workspace: Path) -> str:
-    parts: list[str] = []
-    used = 0
+CODE_SUFFIXES = frozenset({
+    ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".py", ".go", ".rs",
+    ".java", ".kt", ".swift", ".rb", ".php", ".cs", ".c", ".h", ".cpp",
+    ".hpp", ".vue", ".svelte", ".dart", ".scala",
+})
+# A non-focus file this small is shown whole: configs, manifests, tiny modules.
+SMALL_FILE_CHARS = 1_500
+OUTLINE_MAX_LINES = 40
+_OUTLINE_RE = re.compile(
+    # Declarations other code can call. Imports are left out: they say what a
+    # file uses, not what it offers.
+    r"^(?:export\b|module\.exports\b|"
+    r"(?:async\s+)?function\b|class\b|def\b|async\s+def\b|interface\b|"
+    r"type\s+\w+\s*=|(?:const|let|var)\s+[A-Z_][A-Z0-9_]*\s*=|"
+    r"(?:pub\s+)?(?:fn|struct|enum|trait|impl)\b|func\b|package\b)"
+)
+
+
+def _outline(body: str) -> str:
+    """Top-level declarations of a source file: what other code can call."""
+    lines = [
+        line.rstrip()[:200] for line in body.splitlines()
+        if line and not line[0].isspace() and _OUTLINE_RE.match(line)
+    ]
+    more = len(lines) - OUTLINE_MAX_LINES
+    lines = lines[:OUTLINE_MAX_LINES]
+    if more > 0:
+        lines.append(f"...and {more} more declarations")
+    return "\n".join(lines)
+
+
+def _workspace_snapshot(
+    workspace: Path,
+    focus: list[str] | tuple[str, ...] = (),
+    budget: int = MAX_CONTEXT_CHARS,
+) -> str:
+    """Render the workspace for a prompt within ``budget`` characters.
+
+    Files named in ``focus`` (the ones this task builds on or replaces) are
+    included in full. Every other source file is shown as an outline of its
+    top-level declarations, which is what new code needs to integrate with
+    it; small non-source files (configs, manifests) are shown whole. Once the
+    budget is spent the rest are listed by path. Dependency folders,
+    lockfiles and binary assets are never shown.
+    """
     if not workspace.exists():
         return "(empty workspace)"
-    for path in sorted(p for p in workspace.rglob("*") if p.is_file()):
-        if path.is_symlink():
+    by_rel = _prompt_files(workspace)
+    wanted = [rel for rel in dict.fromkeys(focus) if rel in by_rel]
+    wanted_set = set(wanted)
+    order = wanted + sorted(rel for rel in by_rel if rel not in wanted_set)
+
+    parts: list[str] = []
+    omitted: list[str] = []
+    binary: list[str] = []
+    used = 0
+    for rel in order:
+        path = by_rel[rel]
+        if _is_binary(path):
+            binary.append(rel)
             continue
-        rel = path.relative_to(workspace).as_posix()
         try:
             body = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        block = f"\n--- {rel} ---\n{body}\n"
-        if used + len(block) > MAX_CONTEXT_CHARS:
-            parts.append("\n...[workspace snapshot truncated]\n")
-            break
+        is_code = path.suffix.lower() in CODE_SUFFIXES
+        outline = _outline(body) if is_code else ""
+        outline_block = (
+            f"\n--- {rel} (outline, {len(body)} chars) ---\n{outline}\n" if outline else ""
+        )
+        if rel in wanted_set or len(body) <= SMALL_FILE_CHARS:
+            block = f"\n--- {rel} ---\n{body}\n"
+            # A focus file that no longer fits still contributes its outline.
+            if used + len(block) > budget and outline_block:
+                block = outline_block
+        elif outline_block:
+            block = outline_block
+        else:
+            omitted.append(f"- {rel} ({len(body)} chars)")
+            continue
+        if used + len(block) > budget:
+            omitted.append(f"- {rel} ({len(body)} chars)")
+            continue
         parts.append(block)
         used += len(block)
+    if omitted:
+        shown = omitted[:MAX_LISTED_PATHS]
+        more = len(omitted) - len(shown)
+        parts.append(
+            "\n--- other files (contents omitted to save context) ---\n"
+            + "\n".join(shown)
+            + (f"\n- ...and {more} more" if more else "") + "\n"
+        )
+    if binary:
+        shown = binary[:MAX_LISTED_PATHS]
+        more = len(binary) - len(shown)
+        parts.append(
+            f"\n--- binary assets ({len(binary)}, not shown) ---\n"
+            + ", ".join(shown) + (f", ...and {more} more" if more else "") + "\n"
+        )
     return "".join(parts) or "(empty workspace)"
+
+
+def split_command(command: str) -> list[str]:
+    """Split a human-typed verify command into argv, without a shell.
+
+    `shlex.split(posix=False)` keeps quote characters inside tokens, so on
+    Windows `python -c "import app"` became the argument `"import app"` -
+    a string literal that runs nothing and exits 0. Verification then
+    passed without testing anything. Quotes are removed here on every OS.
+    """
+    if os.name != "nt":
+        return shlex.split(command)
+    parts = shlex.split(command, posix=False)
+    out = []
+    for part in parts:
+        if len(part) >= 2 and part[0] == part[-1] and part[0] in {'"', "'"}:
+            part = part[1:-1]
+        out.append(part)
+    return out
 
 
 def _write_bundle(workspace: Path, files: list[dict]) -> list[str]:
@@ -223,7 +400,7 @@ class ProductEngine:
         self.registry = registry
         self.console = console
         self.workspace = run.dir / "product"
-        self.command = shlex.split(verify_command, posix=False) if verify_command else None
+        self.command = split_command(verify_command) if verify_command else None
         self.product = run.data.setdefault("product", {})
 
     def _blueprint(self) -> str:
@@ -266,7 +443,10 @@ Schema: {"tasks":[{"id":"T001","title":"...","objective":"...",
         author_assignment = self.router.assign(
             "propose", author, "standard", why=f"implementing product task {task['id']}"
         )
-        snapshot = _workspace_snapshot(self.workspace)
+        dep_files = self._dependency_files(task)
+        snapshot = _workspace_snapshot(
+            self.workspace, focus=dep_files, budget=IMPLEMENT_CONTEXT_CHARS
+        )
         system = """CLAUDEX-ROLE: product-implement
 You are a senior implementation engineer. Return JSON only. Produce complete
 file contents, never diffs, ellipses, or instructions for the user. Change only
@@ -291,8 +471,16 @@ Review the proposed files against the task and existing workspace. Find real
 correctness, integration, security, and acceptance failures. Return JSON only:
 {"approved":true,"issues":[{"severity":"blocker|major|minor",
 "problem":"...","fix":"..."}]}"""
+        # The reviewer sees the current version of every file being replaced
+        # in full (to catch regressions) and the rest as outlines - it already
+        # has the proposed files, so it does not need the workspace again.
+        review_snapshot = _workspace_snapshot(
+            self.workspace,
+            focus=[f["path"] for f in files],
+            budget=REVIEW_CONTEXT_CHARS,
+        )
         review_user = (
-            f"## Task\n{json.dumps(task, indent=2)}\n\n## Existing workspace\n{snapshot}"
+            f"## Task\n{json.dumps(task, indent=2)}\n\n## Existing workspace\n{review_snapshot}"
             f"\n\n## Proposed files\n{truncate(json.dumps(candidate, ensure_ascii=False), 100_000)}"
         )
         review = _json_call(
@@ -324,7 +512,17 @@ contents: {"files":[{"path":"relative/path","content":"complete contents"}],
             files = _clean_bundle(candidate, self.workspace)
         return files, author, critic
 
-    def _repair(self, task: dict, author: str, verification: dict) -> list[dict]:
+    def _dependency_files(self, task: dict) -> list[str]:
+        """Files written by the tasks this one depends on, in dependency order."""
+        saved = self.product.get("tasks", {})
+        paths: list[str] = []
+        for dep in task.get("depends_on", []):
+            paths.extend(saved.get(dep, {}).get("files", []))
+        return list(dict.fromkeys(paths))
+
+    def _repair(self, task: dict, author: str, verification: dict,
+                written: list[str] | None = None) -> list[dict]:
+        focus = list(written or []) + self._dependency_files(task)
         assignment = self.router.assign(
             "revise", author, "standard", why=f"repairing failed verification for {task['id']}"
         )
@@ -337,7 +535,7 @@ Schema: {"files":[{"path":"relative/path","content":"complete contents"}],
         user = (
             f"## Task\n{json.dumps(task, indent=2)}\n\n## Verification failure\n"
             f"{json.dumps(verification, ensure_ascii=False)}\n\n## Current workspace\n"
-            f"{_workspace_snapshot(self.workspace)}"
+            f"{_workspace_snapshot(self.workspace, focus=focus, budget=IMPLEMENT_CONTEXT_CHARS)}"
         )
         payload = _json_call(
             self.pool, self.run, self.registry, assignment,
@@ -361,7 +559,7 @@ Schema: {"files":[{"path":"relative/path","content":"complete contents"}],
             verification = _verify(self.workspace, self.command, written)
             if not verification["ok"]:
                 self.console.warn(f"{task['id']} verification failed - one repair attempt")
-                repair = self._repair(task, author, verification)
+                repair = self._repair(task, author, verification, written)
                 repaired = _write_bundle(self.workspace, repair)
                 written = list(dict.fromkeys([*written, *repaired]))
                 verification = _verify(self.workspace, self.command, written)

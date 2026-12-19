@@ -1,0 +1,27 @@
+.editions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.ed{border-radius:22px;padding:clamp(26px,3vw,38px);border:1px solid var(--hair);background:var(--bg-2);position:relative;overflow:hidden}
+.ed::after{content:"";position:absolute;inset:-40% -30% auto auto;width:70%;aspect-ratio:1;background:radial-gradient(closest-side,rgba(240,162,76,.14),transparent);pointer-events:none}
+.ed.web::after{background:radial-gradient(closest-side,rgba(127,209,195,.12),transparent)}
+.ed .tag{font-family:var(--mono);font-size:.72rem;letter-spacing:.12em;text-transform:uppercase;color:var(--amber)}
+.ed.web .tag{color:var(--teal)}
+.ed h3{font-size:clamp(1.6rem,2.4vw,2.1rem);margin:.7rem 0 .6rem}
+.ed p{color:var(--g2);margin-bottom:1.4rem;max-width:30rem}
+.ed ul{list-style:none;display:grid;gap:.6rem;margin-top:1.5rem}
+.ed li{display:flex;gap:.7em;color:var(--g1);font-size:.95rem}
+.ed li svg{flex:none;width:18px;height:18px;margin-top:.15em;color:var(--amber)}
+.ed.web li svg{color:var(--teal)}
+.cmd{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:12px 12px 12px 16px;border-radius:12px;background:#0a0908;border:1px solid var(--hair);font-family:var(--mono);font-size:.84rem;color:var(--peach)}
+.cmd code{min-width:0;overflow-x:auto;white-space:nowrap;scrollbar-width:none}
+.cmd code::-webkit-scrollbar{display:none}
+.cmd code::before{content:"$ ";color:var(--g3)}
+.copy{flex:none;display:inline-flex;align-items:center;gap:.4em;padding:6px 10px;border-radius:8px;font-family:var(--sans);font-size:.78rem;color:var(--g1);border:1px solid var(--hair);transition:all .2s}
+.copy:hover{color:#fff;border-color:rgba(240,162,76,.4)}
+.copy.ok{color:var(--teal);border-color:rgba(127,209,195,.5)}
+.copy svg{width:14px;height:14px}
+
+/* transports */
+.transports{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-top:16px}
+.tp{padding:22px 22px 24px;border-radius:16px;border:1px solid var(--hair);background:rgba(255,255,255,.015)}
+.tp .flag{font-family:var(--mono);font-size:.82rem;color:var(--amber)}
+.tp h4{font-weight:500;font-size:1.1rem;margin:.5rem 0 .35rem}
+.tp p{color:var(--g2);font-size:.9rem}

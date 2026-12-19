@@ -9,3 +9,11 @@ runs/
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# editor / merge leftovers
+*.orig
+*.orig-backup
+
+# desktop app build output
+/build/
+/dist/

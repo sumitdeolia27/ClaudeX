@@ -246,10 +246,13 @@ def profile(run, phases, router, pool, registry, console, offline: bool = False)
     if plan.get("summary"):
         console.dim(plan["summary"][:140])
     if dropped:
-        console.dim(
-            "dropping: "
-            + ", ".join(f"{d['id']} ({d['reason'][:40]})" for d in plan["drop"][:6])
-        )
+        console.dim(f"dropping {dropped} phase(s) that do not fit:")
+        for d in plan["drop"][:8]:
+            reason = str(d.get("reason", "")).strip()
+            reason = reason if len(reason) <= 90 else reason[:87].rstrip() + "..."
+            console.dim(f"  {d['id']}: {reason}")
+        if dropped > 8:
+            console.dim(f"  and {dropped - 8} more")
     if added:
         console.dim("adding: " + ", ".join(p["title"] for p in plan["add"]))
     if not dropped and not added:

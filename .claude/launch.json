@@ -1,0 +1,33 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "claudex-studio",
+      "runtimeExecutable": "python",
+      "runtimeArgs": [
+        "-m",
+        "claudex",
+        "web",
+        "--no-browser",
+        "--port",
+        "8765"
+      ],
+      "port": 8765
+    },
+    {
+      "name": "claudex-website",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "--prefix",
+        "website",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "5173",
+        "--strictPort"
+      ],
+      "port": 5173
+    }
+  ]
+}

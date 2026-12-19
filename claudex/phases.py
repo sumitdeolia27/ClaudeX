@@ -128,6 +128,7 @@ def parse_selection(spec: str, known: list[int]) -> list[int]:
     if not spec or spec.strip() in {"all", "*"}:
         return sorted(known)
     chosen: set[int] = set()
+    known_set = set(known)
     for chunk in spec.replace(" ", "").split(","):
         if not chunk:
             continue
@@ -135,7 +136,12 @@ def parse_selection(spec: str, known: list[int]) -> list[int]:
             lo, _, hi = chunk.partition("-")
             if not (lo.isdigit() and hi.isdigit()):
                 raise SystemExit(f"Bad phase range '{chunk}'. Use e.g. 1-9,12")
-            chosen.update(range(int(lo), int(hi) + 1))
+            # A range means "whatever exists in here": the profiler may have
+            # dropped phases inside it, and that is not the user's mistake.
+            span = set(range(int(lo), int(hi) + 1)) & known_set
+            if not span:
+                raise SystemExit(f"No phases in range '{chunk}'. Known: {sorted(known)}")
+            chosen.update(span)
         elif chunk.isdigit():
             chosen.add(int(chunk))
         else:

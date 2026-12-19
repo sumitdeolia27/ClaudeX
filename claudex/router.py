@@ -109,6 +109,10 @@ class Router:
         return self.ladder[idx]
 
     def base_tier(self, role: str, profile: str) -> str:
+        if getattr(self.registry, "quality", "max") == "economy":
+            override = self.registry.data.get("routing_economy", {}).get(role, {})
+            if profile in override:
+                return override[profile]
         table = self.registry.routing.get(role, {})
         return table.get(profile) or table.get("standard") or "balanced"
 
